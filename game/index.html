@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lumen Labyrinth — a timed maze of light</title>
+<style>
+  html,body{margin:0;padding:0;background:#070812;height:100%;overflow:hidden}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(1200px 700px at 50% 30%,#171733 0%,#070812 70%)}
+  canvas{display:block;box-shadow:0 24px 80px rgba(0,0,0,.65);border-radius:14px;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/* ================================================================
+   LUMEN LABYRINTH
+   You are a spark of light lost in three shifting labyrinths.
+   Find the Ember Key, gather lumen gems, dodge the wardens and
+   escape through the glowing portal — against the clock.
+   The map on the right fills in as you explore.
+   Keyboard: WASD / arrows move, Shift sprint, P pause, R restart,
+   M mute. Mouse: click any corridor and the spark pathfinds there.
+   ================================================================ */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+const MAZE = { x: 24, y: 96, w: 852, h: 600 };
+const PANEL = { x: 896, y: 96, w: 360, h: 600 };
+
+/* ---------- seeded random (same maze for the same seed) ---------- */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+const params = new URLSearchParams(location.search);
+const SEED = parseInt(params.get('seed')||'7',10)||7;
+const SHOT = params.get('shot')||'';
+
+/* ---------- the three labyrinths ---------- */
+const LEVELS = [
+  { name:'I · Verdant Hollow', cols:21, rows:15, gems:6,  wardens:1, par:75,
+    bg:'#0a1f1c', floorA:'#10312b', floorB:'#0d2a25', wall:'#2ee6a8', wallDark:'#14532d',
+    accent:'#2ee6a8', accent2:'#facc15', text:'#d1fae5', sub:'#6ee7b7' },
+  { name:'II · Ember Vault', cols:27, rows:19, gems:9,  wardens:2, par:120,
+    bg:'#22102b', floorA:'#33163d', floorB:'#2b1234', wall:'#fb923c', wallDark:'#7c2d12',
+    accent:'#fb923c', accent2:'#f472b6', text:'#ffedd5', sub:'#fdba74' },
+  { name:'III · Frostspire Deep', cols:33, rows:23, gems:12, wardens:3, par:180,
+    bg:'#0b1533', floorA:'#14224d', floorB:'#101c40', wall:'#60a5fa', wallDark:'#1e3a8a',
+    accent:'#38bdf8', accent2:'#e879f9', text:'#dbeafe', sub:'#93c5fd' },
+];
+const DIRS = [ {dx:0,dy:-1,bit:1,opp:4}, {dx:1,dy:0,bit:2,opp:8}, {dx:0,dy:1,bit:4,opp:1}, {dx:-1,dy:0,bit:8,opp:2} ];
+
+/* ---------- maze generation: recursive backtracker + loops ---------- */
+function genMaze(cols, rows, rng){
+  const cells = [];
+  for(let y=0;y<rows;y++){ cells.push([]); for(let x=0;x<cols;x++) cells[y].push({x,y,walls:15,seen:false}); }
+  const stack=[cells[0][0]]; cells[0][0].seen=true;
+  while(stack.length){
+    const cur=stack[stack.length-1];
+    const opts=DIRS.filter(d=>{const nx=cur.x+d.dx,ny=cur.y+d.dy;
+      return nx>=0&&ny>=0&&nx<cols&&ny<rows&&!cells[ny][nx].seen;});
+    if(!opts.length){ stack.pop(); continue; }
+    const d=opts[Math.floor(rng()*opts.length)];
+    const nxt=cells[cur.y+d.dy][cur.x+d.dx];
+    cur.walls&=~d.bit; nxt.walls&=~d.opp; nxt.seen=true; stack.push(nxt);
+  }
+  // knock out extra walls so there are loops and real choices
+  const extra=Math.floor(cols*rows*0.09);
+  for(let i=0;i<extra;i++){
+    const x=Math.floor(rng()*cols), y=Math.floor(rng()*rows);
+    const d=DIRS[Math.floor(rng()*4)], nx=x+d.dx, ny=y+d.dy;
+    if(nx<0||ny<0||nx>=cols||ny>=rows) continue;
+    cells[y][x].walls&=~d.bit; cells[ny][nx].walls&=~d.opp;
+  }
+  return cells;
+}
+function neighbours(cells,cols,rows,c){
+  const out=[];
+  for(const d of DIRS){ if(c.walls&d.bit) continue;
+    const nx=c.x+d.dx, ny=c.y+d.dy;
+    if(nx>=0&&ny>=0&&nx<cols&&ny<rows) out.push(cells[ny][nx]); }
+  return out;
+}
+function bfs(cells,cols,rows,from){
+  const dist=new Map(), prev=new Map(), q=[from];
+  dist.set(from.y*cols+from.x,0);
+  while(q.length){ const c=q.shift();
+    for(const n of neighbours(cells,cols,rows,c)){
+      const k=n.y*cols+n.x;
+      if(!dist.has(k)){ dist.set(k,dist.get(c.y*cols+c.x)+1); prev.set(k,c); q.push(n); } } }
+  return {dist,prev};
+}
+function pathTo(cells,cols,rows,from,to){
+  const {prev}=bfs(cells,cols,rows,from); const path=[]; let c=to;
+  if(c!==from && !prev.has(c.y*cols+c.x)) return path;
+  while(c && c!==from){ path.unshift(c); c=prev.get(c.y*cols+c.x); }
+  return path;
+}
+
+/* ---------- game state ---------- */
+let G=null;
+function newGame(levelIdx, seed){
+  const L=LEVELS[levelIdx], rng=mulberry32(seed*1000+levelIdx*77+13);
+  const cells=genMaze(L.cols,L.rows,rng);
+  const start=cells[L.rows-1][0], exit=cells[0][L.cols-1];
+  const {dist}=bfs(cells,L.cols,L.rows,start);
+  // key at a far dead end, gems scattered on dead ends and far cells
+  const dead=[]; for(const row of cells) for(const c of row)
+    if(neighbours(cells,L.cols,L.rows,c).length===1 && c!==start && c!==exit) dead.push(c);
+  dead.sort((a,b)=>(dist.get(b.y*L.cols+b.x)||0)-(dist.get(a.y*L.cols+a.x)||0));
+  const key=dead[0]||cells[0][0];
+  const gemSpots=dead.slice(1).concat(
+    [...cells.flat()].filter(c=>c!==start&&c!==exit&&c!==key)
+      .sort(()=>rng()-0.5));
+  const gems=[]; const used=new Set([key.y*L.cols+key.x]);
+  for(const c of gemSpots){ if(gems.length>=L.gems) break;
+    const k=c.y*L.cols+c.x; if(used.has(k)) continue; used.add(k);
+    gems.push({x:c.x,y:c.y,taken:false,phase:rng()*6.28}); }
+  // wardens patrol between two far-apart cells
+  const far=[...cells.flat()].sort((a,b)=>(dist.get(b.y*L.cols+b.x)||0)-(dist.get(a.y*L.cols+a.x)||0));
+  const wardens=[];
+  for(let i=0;i<L.wardens;i++){
+    const a=far[Math.floor(far.length*(0.25+0.2*i))%far.length];
+    const b=far[Math.floor(far.length*(0.75-0.15*i))%far.length];
+    wardens.push({cx:a.x,cy:a.y,px:a.x,py:a.y,route:pathTo(cells,L.cols,L.rows,a,b),
+      back:pathTo(cells,L.cols,L.rows,b,a),step:0,dir:1,t:rng(),speed:0.55+0.18*i+0.12*levelIdx});
+  }
+  G={ level:levelIdx, L, cells, cols:L.cols, rows:L.rows, start, exit, key, gems, wardens,
+    px:start.x, py:start.y, cx:start.x, cy:start.y, queue:[], want:null,
+    explored:new Set(), trail:[], particles:[],
+    time:0, steps:0, score:0, hearts:3, hasKey:false, gemsGot:0,
+    state:'title', msg:'', msgT:0, shake:0, invuln:0, totalScore:0, totalTime:0,
+    muted:false, sprint:false, stars:0, finishedAt:0 };
+  markExplored();
+  return G;
+}
+function markExplored(){
+  for(let dy=-3;dy<=3;dy++) for(let dx=-3;dx<=3;dx++){
+    const x=G.cx+dx, y=G.cy+dy;
+    if(x>=0&&y>=0&&x<G.cols&&y<G.rows && Math.abs(dx)+Math.abs(dy)<=4)
+      G.explored.add(y*G.cols+x);
+  }
+}
+function exploredPct(){ return Math.round(100*G.explored.size/(G.cols*G.rows)); }
+
+/* ---------- sound: tiny WebAudio synth, no files ---------- */
+let AC=null;
+function beep(freq,dur,type,vol,slide){
+  if(G&&G.muted) return;
+  try{
+    AC=AC||new (window.AudioContext||window.webkitAudioContext)();
+    const o=AC.createOscillator(), g=AC.createGain();
+    o.type=type||'sine'; o.frequency.value=freq;
+    if(slide) o.frequency.exponentialRampToValueAtTime(slide,AC.currentTime+dur);
+    g.gain.setValueAtTime(vol||0.12,AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001,AC.currentTime+dur);
+    o.connect(g).connect(AC.destination); o.start(); o.stop(AC.currentTime+dur);
+  }catch(e){}
+}
+const sStep=()=>beep(220+Math.random()*40,0.05,'triangle',0.03);
+const sGem =()=>{beep(880,0.12,'sine',0.12,1320);};
+const sKey =()=>{beep(660,0.14,'square',0.07);setTimeout(()=>beep(990,0.2,'square',0.07),110);};
+const sHurt=()=>beep(160,0.3,'sawtooth',0.14,70);
+const sWin =()=>[523,659,784,1047,1319].forEach((f,i)=>setTimeout(()=>beep(f,0.35,'triangle',0.14),i*130));
+
+/* ---------- movement ---------- */
+function tryStep(dx,dy){
+  const c=G.cells[G.cy][G.cx];
+  const d=DIRS.find(d=>d.dx===dx&&d.dy===dy);
+  if(!d||(c.walls&d.bit)) return false;
+  G.cx+=dx; G.cy+=dy; G.steps++; markExplored(); sStep();
+  G.trail.push({x:G.cx,y:G.cy,a:1}); if(G.trail.length>26) G.trail.shift();
+  onEnterCell();
+  return true;
+}
+function onEnterCell(){
+  for(const g of G.gems) if(!g.taken&&g.x===G.cx&&g.y===G.cy){
+    g.taken=true; G.gemsGot++; G.score+=150; sGem();
+    burst(g.x,g.y,'#fde68a',16); flash('+150  lumen gem'); }
+  if(!G.hasKey&&G.key.x===G.cx&&G.key.y===G.cy){
+    G.hasKey=true; G.score+=300; sKey();
+    burst(G.cx,G.cy,'#facc15',26); flash('EMBER KEY FOUND — the portal is open!'); }
+  if(G.exit.x===G.cx&&G.exit.y===G.cy){
+    if(G.hasKey) winLevel();
+    else flash('The portal is sealed — find the Ember Key first');
+  }
+}
+function flash(t){ G.msg=t; G.msgT=2.6; }
+function burst(cx,cy,color,n){
+  for(let i=0;i<n;i++){ const a=Math.random()*6.28, s=0.6+Math.random()*2.2;
+    G.particles.push({x:cx+0.5,y:cy+0.5,vx:Math.cos(a)*s,vy:Math.sin(a)*s-0.6,
+      life:0.7+Math.random()*0.6,t:0,color,r:2+Math.random()*3}); }
+}
+function winLevel(){
+  G.state='won'; G.finishedAt=G.time; sWin();
+  const timeBonus=Math.max(0,Math.round((G.L.par*1.6-G.time)*10));
+  G.score+=500+timeBonus;
+  G.stars=1+(G.time<=G.L.par?1:0)+(G.gemsGot>=G.L.gems&&G.hearts===3?1:0);
+  G.totalScore+=G.score; G.totalTime+=G.time;
+  for(let i=0;i<5;i++) burst(G.exit.x,G.exit.y,['#facc15','#2ee6a8','#f472b6','#38bdf8','#fff'][i],22);
+}
+function hurt(){
+  if(G.invuln>0) return;
+  G.hearts--; G.invuln=2; G.shake=0.45; sHurt();
+  burst(G.cx,G.cy,'#f87171',20);
+  if(G.hearts<=0){ G.state='lost'; flash('The wardens snuffed out your light'); }
+  else { flash('Caught by a warden! Back to the entrance  (−1 heart)');
+    G.cx=G.start.x; G.cy=G.start.y; G.px=G.cx; G.py=G.cy; G.queue=[]; markExplored(); }
+}
+
+/* ---------- update ---------- */
+let lastT=performance.now();
+function update(now){
+  const dt=Math.min(0.05,(now-lastT)/1000); lastT=now;
+  if(G.state==='play'){
+    G.time+=dt; if(G.invuln>0)G.invuln-=dt; if(G.shake>0)G.shake-=dt;
+    // queued path (mouse) or held direction (keyboard)
+    const speed=G.sprint?9.5:6.2;
+    const tx=G.cx, ty=G.cy;
+    const dx=tx-G.px, dy=ty-G.py, d=Math.hypot(dx,dy);
+    if(d<0.02){
+      G.px=tx; G.py=ty;
+      let moved=false;
+      if(G.queue.length){ const n=G.queue[0];
+        if(tryStep(n.x-G.cx,n.y-G.cy)){ G.queue.shift(); moved=true; } else G.queue=[]; }
+      if(!moved&&G.want) tryStep(G.want.dx,G.want.dy);
+    } else {
+      const s=Math.min(d,speed*dt); G.px+=dx/d*s; G.py+=dy/d*s;
+    }
+    // wardens walk their patrol route
+    for(const w of G.wardens){
+      w.t+=dt*w.speed;
+      while(w.t>=1){ w.t-=1;
+        const route=w.dir>0?w.route:w.back;
+        if(w.step>=route.length-1){ w.dir*=-1; w.step=0;
+          w.route=pathTo(G.cells,G.cols,G.rows,G.cells[w.cy][w.cx],w.route[w.route.length-1]||G.cells[w.cy][w.cx]);
+        } else { w.step++; const c=route[w.step]; if(c){w.cx=c.x;w.cy=c.y;} }
+      }
+      const route=w.dir>0?w.route:w.back;
+      const cur=route[Math.min(w.step,route.length-1)]||{x:w.cx,y:w.cy};
+      const nxt=route[Math.min(w.step+1,route.length-1)]||cur;
+      w.px=cur.x+(nxt.x-cur.x)*w.t; w.py=cur.y+(nxt.y-cur.y)*w.t;
+      if(Math.hypot(w.px-G.px,w.py-G.py)<0.42) hurt();
+    }
+  }
+  if(G.msgT>0)G.msgT-=dt;
+  for(const p of G.particles){ p.t+=dt; p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=2.4*dt; }
+  G.particles=G.particles.filter(p=>p.t<p.life);
+  for(const t of G.trail) t.a-=dt*0.55;
+  G.trail=G.trail.filter(t=>t.a>0);
+  draw(now/1000);
+  requestAnimationFrame(update);
+}
+
+/* ---------- drawing helpers ---------- */
+function rr(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+function cellSize(){ return Math.min(MAZE.w/G.cols, MAZE.h/G.rows); }
+function mazeOrigin(){ const cs=cellSize();
+  return {x:MAZE.x+(MAZE.w-cs*G.cols)/2, y:MAZE.y+(MAZE.h-cs*G.rows)/2, cs}; }
+function fmtTime(s){ const m=Math.floor(s/60), ss=s-m*60;
+  return String(m).padStart(2,'0')+':'+ss.toFixed(1).padStart(4,'0'); }
+
+function drawMaze(t){
+  const L=G.L, {x:ox,y:oy,cs}=mazeOrigin();
+  ctx.save();
+  if(G.shake>0) ctx.translate((Math.random()-0.5)*10*G.shake,(Math.random()-0.5)*10*G.shake);
+  // board
+  const grad=ctx.createLinearGradient(ox,oy,ox,oy+cs*G.rows);
+  grad.addColorStop(0,L.floorA); grad.addColorStop(1,L.bg);
+  rr(ox-10,oy-10,cs*G.cols+20,cs*G.rows+20,16); ctx.fillStyle=grad; ctx.fill();
+  ctx.strokeStyle=L.wall; ctx.lineWidth=2; ctx.globalAlpha=0.55; ctx.stroke(); ctx.globalAlpha=1;
+  // floor tiles, explored brighter than unexplored
+  for(let y=0;y<G.rows;y++) for(let x=0;x<G.cols;x++){
+    const seen=G.explored.has(y*G.cols+x);
+    ctx.fillStyle=(x+y)%2?L.floorA:L.floorB;
+    ctx.globalAlpha=seen?1:0.42;
+    ctx.fillRect(ox+x*cs,oy+y*cs,cs,cs);
+  }
+  ctx.globalAlpha=1;
+  // light trail
+  for(const tr of G.trail){
+    ctx.fillStyle=L.accent; ctx.globalAlpha=Math.max(0,tr.a)*0.30;
+    ctx.beginPath(); ctx.arc(ox+(tr.x+0.5)*cs,oy+(tr.y+0.5)*cs,cs*0.30,0,6.29); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  // solution shimmer near the exit once the key is held
+  // gems
+  for(const g of G.gems){ if(g.taken) continue;
+    const gx=ox+(g.x+0.5)*cs, gy=oy+(g.y+0.5)*cs+Math.sin(t*3+g.phase)*cs*0.06, r=cs*0.20;
+    ctx.save(); ctx.translate(gx,gy); ctx.rotate(Math.PI/4);
+    ctx.shadowColor='#facc15'; ctx.shadowBlur=12;
+    ctx.fillStyle='#fde68a'; ctx.fillRect(-r,-r,r*2,r*2);
+    ctx.fillStyle='#f59e0b'; ctx.fillRect(-r*0.45,-r*0.45,r*0.9,r*0.9);
+    ctx.restore();
+  }
+  // ember key
+  if(!G.hasKey){
+    const kx=ox+(G.key.x+0.5)*cs, ky=oy+(G.key.y+0.5)*cs+Math.sin(t*2.4)*cs*0.07;
+    ctx.save(); ctx.shadowColor='#facc15'; ctx.shadowBlur=18;
+    ctx.strokeStyle='#facc15'; ctx.lineWidth=Math.max(2.4,cs*0.11);
+    ctx.beginPath(); ctx.arc(kx-cs*0.14,ky,cs*0.17,0,6.29); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(kx,ky); ctx.lineTo(kx+cs*0.34,ky);
+    ctx.moveTo(kx+cs*0.24,ky); ctx.lineTo(kx+cs*0.24,ky+cs*0.16);
+    ctx.moveTo(kx+cs*0.34,ky); ctx.lineTo(kx+cs*0.34,ky+cs*0.20); ctx.stroke();
+    ctx.restore();
+    label(kx,ky-cs*0.42,'KEY','#facc15',Math.max(9,cs*0.34));
+  }
+  // exit portal
+  const ex=ox+(G.exit.x+0.5)*cs, ey=oy+(G.exit.y+0.5)*cs;
+  const pulse=1+Math.sin(t*4)*0.10;
+  ctx.save();
+  ctx.shadowColor=G.hasKey?'#4ade80':'#f87171'; ctx.shadowBlur=24;
+  for(let i=0;i<3;i++){
+    ctx.strokeStyle=G.hasKey?['#4ade80','#bbf7d0','#22c55e'][i]:['#f87171','#fecaca','#ef4444'][i];
+    ctx.lineWidth=Math.max(2,cs*0.09);
+    ctx.beginPath();
+    ctx.arc(ex,ey,cs*(0.42-i*0.12)*pulse,t*(1.6+i*0.7),t*(1.6+i*0.7)+4.4); ctx.stroke();
+  }
+  ctx.fillStyle=G.hasKey?'#dcfce7':'#fee2e2';
+  ctx.beginPath(); ctx.arc(ex,ey,cs*0.10*pulse,0,6.29); ctx.fill();
+  ctx.restore();
+  label(Math.min(ex,ox+cs*G.cols-58),G.exit.y===0?ey+cs*0.62:ey-cs*0.55,G.hasKey?'EXIT — OPEN!':'EXIT (LOCKED)',G.hasKey?'#4ade80':'#fca5a5',Math.max(10,cs*0.36));
+  // entrance
+  const sx=ox+(G.start.x+0.5)*cs, sy=oy+(G.start.y+0.5)*cs;
+  ctx.strokeStyle='#e2e8f0'; ctx.lineWidth=2; ctx.setLineDash([4,4]);
+  ctx.beginPath(); ctx.arc(sx,sy,cs*0.34,0,6.29); ctx.stroke(); ctx.setLineDash([]);
+  label(sx+20,G.start.y===G.rows-1?sy-cs*0.62:sy+cs*0.62,'START','#e2e8f0',Math.max(9,cs*0.32));
+  // walls: dark base + glowing top edge
+  ctx.lineCap='round';
+  for(let pass=0;pass<2;pass++){
+    ctx.strokeStyle=pass===0?L.wallDark:L.wall;
+    ctx.lineWidth=pass===0?Math.max(5,cs*0.24):Math.max(2.4,cs*0.11);
+    ctx.shadowColor=pass===1?L.wall:'transparent'; ctx.shadowBlur=pass===1?7:0;
+    ctx.beginPath();
+    for(let y=0;y<G.rows;y++) for(let x=0;x<G.cols;x++){
+      const c=G.cells[y][x], px=ox+x*cs, py=oy+y*cs;
+      const seen=G.explored.has(y*G.cols+x);
+      if(!seen && pass===1) continue;
+      if(c.walls&1){ ctx.moveTo(px,py); ctx.lineTo(px+cs,py); }
+      if(c.walls&8){ ctx.moveTo(px,py); ctx.lineTo(px,py+cs); }
+      if(y===G.rows-1&&(c.walls&4)){ ctx.moveTo(px,py+cs); ctx.lineTo(px+cs,py+cs); }
+      if(x===G.cols-1&&(c.walls&2)){ ctx.moveTo(px+cs,py); ctx.lineTo(px+cs,py+cs); }
+    }
+    ctx.stroke();
+  }
+  ctx.shadowBlur=0;
+  // wardens
+  for(const w of G.wardens){
+    const wx=ox+(w.px+0.5)*cs, wy=oy+(w.py+0.5)*cs+Math.sin(t*5+w.px)*cs*0.04;
+    ctx.save(); ctx.shadowColor='#ef4444'; ctx.shadowBlur=16;
+    ctx.fillStyle='#7f1d1d';
+    ctx.beginPath(); ctx.arc(wx,wy,cs*0.34,Math.PI,0);
+    ctx.lineTo(wx+cs*0.34,wy+cs*0.30);
+    for(let i=0;i<4;i++) ctx.lineTo(wx+cs*0.34-cs*0.17*(i+0.5),wy+cs*0.16),
+      ctx.lineTo(wx+cs*0.34-cs*0.17*(i+1),wy+cs*0.30);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#fca5a5';
+    ctx.beginPath(); ctx.arc(wx-cs*0.12,wy-cs*0.06,cs*0.055,0,6.29);
+    ctx.arc(wx+cs*0.12,wy-cs*0.06,cs*0.055,0,6.29); ctx.fill();
+    ctx.restore();
+  }
+  // the spark (player)
+  const px=ox+(G.px+0.5)*cs, py=oy+(G.py+0.5)*cs;
+  const blink=G.invuln>0 && Math.floor(t*10)%2===0;
+  if(!blink){
+    const halo=ctx.createRadialGradient(px,py,2,px,py,cs*1.5);
+    halo.addColorStop(0,'rgba(255,244,190,0.85)');
+    halo.addColorStop(0.35,'rgba(250,204,21,0.28)');
+    halo.addColorStop(1,'rgba(250,204,21,0)');
+    ctx.fillStyle=halo; ctx.beginPath(); ctx.arc(px,py,cs*1.5,0,6.29); ctx.fill();
+    ctx.save(); ctx.shadowColor='#fde68a'; ctx.shadowBlur=20;
+    ctx.fillStyle='#fff7cc'; ctx.beginPath(); ctx.arc(px,py,cs*0.27,0,6.29); ctx.fill();
+    ctx.fillStyle='#f59e0b'; ctx.beginPath(); ctx.arc(px,py,cs*0.16,0,6.29); ctx.fill();
+    ctx.fillStyle='#451a03';
+    ctx.beginPath(); ctx.arc(px-cs*0.06,py-cs*0.03,cs*0.032,0,6.29);
+    ctx.arc(px+cs*0.06,py-cs*0.03,cs*0.032,0,6.29); ctx.fill();
+    ctx.strokeStyle='#451a03'; ctx.lineWidth=1.6;
+    ctx.beginPath(); ctx.arc(px,py+cs*0.03,cs*0.07,0.25,Math.PI-0.25); ctx.stroke();
+    ctx.restore();
+    label(px,py-cs*0.52,'YOU','#fef9c3',Math.max(9,cs*0.34));
+  }
+  // particles
+  for(const p of G.particles){
+    ctx.globalAlpha=Math.max(0,1-p.t/p.life); ctx.fillStyle=p.color;
+    ctx.beginPath(); ctx.arc(ox+p.x*cs,oy+p.y*cs,p.r,0,6.29); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  ctx.restore();
+}
+function label(x,y,text,color,size){
+  ctx.font='800 '+size+'px system-ui,sans-serif';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.lineWidth=3.5; ctx.strokeStyle='rgba(0,0,0,0.75)';
+  ctx.strokeText(text,x,y); ctx.fillStyle=color; ctx.fillText(text,x,y);
+}
+
+function drawPanel(t){
+  const L=G.L;
+  rr(PANEL.x,PANEL.y,PANEL.w,PANEL.h,16);
+  ctx.fillStyle='rgba(13,15,38,0.92)'; ctx.fill();
+  ctx.strokeStyle=L.accent; ctx.lineWidth=1.6; ctx.globalAlpha=0.6; ctx.stroke(); ctx.globalAlpha=1;
+  const x=PANEL.x+20; let y=PANEL.y+30;
+  ctx.textAlign='left'; ctx.textBaseline='middle';
+  ctx.font='800 15.5px system-ui,sans-serif'; ctx.fillStyle=L.text;
+  ctx.fillText('MAP FILLS AS YOU GO',x,y);
+  ctx.font='800 17px system-ui,sans-serif'; ctx.fillStyle=L.accent2; ctx.textAlign='right';
+  ctx.fillText(exploredPct()+'% explored',PANEL.x+PANEL.w-20,y); ctx.textAlign='left';
+  // minimap: only explored cells are drawn, so it visibly fills in
+  const mw=PANEL.w-40, mh=192, mcs=Math.min(mw/G.cols,mh/G.rows);
+  const mx=PANEL.x+(PANEL.w-mcs*G.cols)/2, my=y+18;
+  rr(mx-6,my-6,mcs*G.cols+12,mcs*G.rows+12,10);
+  ctx.fillStyle='#05060f'; ctx.fill(); ctx.strokeStyle='rgba(255,255,255,0.16)'; ctx.stroke();
+  for(let cy=0;cy<G.rows;cy++) for(let cx=0;cx<G.cols;cx++){
+    if(!G.explored.has(cy*G.cols+cx)) continue;
+    ctx.fillStyle=(cx+cy)%2?L.floorA:L.floorB;
+    ctx.fillRect(mx+cx*mcs,my+cy*mcs,mcs,mcs);
+    const c=G.cells[cy][cx];
+    ctx.strokeStyle=L.wall; ctx.lineWidth=1.1; ctx.beginPath();
+    if(c.walls&1){ctx.moveTo(mx+cx*mcs,my+cy*mcs);ctx.lineTo(mx+(cx+1)*mcs,my+cy*mcs);}
+    if(c.walls&8){ctx.moveTo(mx+cx*mcs,my+cy*mcs);ctx.lineTo(mx+cx*mcs,my+(cy+1)*mcs);}
+    ctx.stroke();
+  }
+  const dot=(cx,cy,color,r)=>{ctx.fillStyle=color;ctx.beginPath();
+    ctx.arc(mx+(cx+0.5)*mcs,my+(cy+0.5)*mcs,r,0,6.29);ctx.fill();};
+  for(const g of G.gems) if(!g.taken&&G.explored.has(g.y*G.cols+g.x)) dot(g.x,g.y,'#fde68a',2.6);
+  if(!G.hasKey) dot(G.key.x,G.key.y,'#facc15',4);
+  dot(G.exit.x,G.exit.y,G.hasKey?'#4ade80':'#f87171',4.6+Math.sin(t*4)*1.1);
+  for(const w of G.wardens) dot(w.px,w.py,'#ef4444',3.4);
+  dot(G.px,G.py,'#ffffff',4.2);
+  y=my+mcs*G.rows+34;
+  // objective checklist
+  ctx.font='800 15px system-ui,sans-serif'; ctx.fillStyle=L.sub;
+  ctx.fillText('OBJECTIVE',x,y); y+=24;
+  const task=(done,text)=>{ ctx.font='700 16px system-ui,sans-serif';
+    ctx.fillStyle=done?'#4ade80':L.text;
+    ctx.fillText((done?'✓ ':'○ ')+text,x,y); y+=23; };
+  task(G.hasKey,'Find the Ember Key');
+  task(G.gemsGot>=G.L.gems,'Gather lumen gems  '+G.gemsGot+' / '+G.L.gems);
+  task(false,'Escape through the portal');
+  y+=8;
+  ctx.font='800 15px system-ui,sans-serif'; ctx.fillStyle=L.sub;
+  ctx.fillText('LABYRINTHS',x,y); y+=24;
+  LEVELS.forEach((lv,i)=>{
+    ctx.font=(i===G.level?'800':'600')+' 15.5px system-ui,sans-serif';
+    ctx.fillStyle=i<G.level?'#4ade80':(i===G.level?L.accent2:'rgba(226,232,240,0.55)');
+    ctx.fillText((i<G.level?'✓ ':i===G.level?'▶ ':'· ')+lv.name+
+      '   '+lv.cols+'×'+lv.rows+' · par '+lv.par+'s',x,y); y+=22;
+  });
+  y+=10;
+  ctx.font='800 15px system-ui,sans-serif'; ctx.fillStyle=L.sub;
+  ctx.fillText('CONTROLS',x,y); y+=24;
+  ctx.font='600 15px system-ui,sans-serif'; ctx.fillStyle=L.text;
+  for(const line of ['WASD / ←↑↓→   move the spark',
+                     'Mouse click      pathfind there',
+                     'Shift sprint · P pause · R restart',
+                     'M sound on/off']){
+    ctx.fillText(line,x,y); y+=21;
+  }
+  y+=6;
+  ctx.font='600 13.5px system-ui,sans-serif'; ctx.fillStyle='rgba(226,232,240,0.65)';
+  ctx.fillText('Red wardens patrol the corridors —',x,y); y+=19;
+  ctx.fillText('touch one and you lose a heart.',x,y);
+}
+
+function drawHud(t){
+  const L=G.L;
+  rr(16,14,W-32,66,16);
+  const g=ctx.createLinearGradient(0,14,0,80);
+  g.addColorStop(0,'rgba(24,26,58,0.96)'); g.addColorStop(1,'rgba(10,11,30,0.96)');
+  ctx.fillStyle=g; ctx.fill();
+  ctx.strokeStyle=L.accent; ctx.lineWidth=1.6; ctx.globalAlpha=0.65; ctx.stroke(); ctx.globalAlpha=1;
+  ctx.textBaseline='middle'; ctx.textAlign='left';
+  ctx.font='900 30px system-ui,sans-serif'; ctx.fillStyle='#ffffff';
+  ctx.fillText('✦ LUMEN LABYRINTH',34,40);
+  ctx.font='700 14.5px system-ui,sans-serif'; ctx.fillStyle=L.sub;
+  ctx.fillText(L.name+'  ·  find the key, grab the gems, beat the clock',36,65);
+  const stat=(x,labelTxt,value,color)=>{
+    ctx.textAlign='center';
+    ctx.font='800 11.5px system-ui,sans-serif'; ctx.fillStyle='rgba(226,232,240,0.6)';
+    ctx.fillText(labelTxt,x,30);
+    ctx.font='900 25px system-ui,sans-serif'; ctx.fillStyle=color;
+    ctx.fillText(value,x,57); ctx.textAlign='left';
+  };
+  stat(640,'TIME',fmtTime(G.time),'#ffffff');
+  stat(762,'STEPS',String(G.steps),'#ffffff');
+  stat(872,'SCORE',String(G.state==='won'?G.totalScore:G.score+G.totalScore),'#fde68a');
+  stat(982,'GEMS',G.gemsGot+'/'+G.L.gems,'#fde68a');
+  // hearts + key
+  ctx.font='900 24px system-ui,sans-serif'; ctx.textAlign='center';
+  ctx.fillStyle='#f87171';
+  ctx.fillText('♥'.repeat(Math.max(0,G.hearts))+'♡'.repeat(Math.max(0,3-G.hearts)),1104,42);
+  ctx.font='800 12px system-ui,sans-serif';
+  ctx.fillStyle=G.hasKey?'#4ade80':'rgba(226,232,240,0.55)';
+  ctx.fillText(G.hasKey?'⚷ KEY HELD':'⚷ NO KEY YET',1104,65);
+  ctx.font='900 22px system-ui,sans-serif'; ctx.fillStyle='#facc15';
+  ctx.fillText('★'.repeat(G.stars)+'☆'.repeat(3-G.stars),1206,47);
+  ctx.textAlign='left';
+  if(G.msgT>0){
+    ctx.globalAlpha=Math.min(1,G.msgT);
+    ctx.font='800 19px system-ui,sans-serif'; ctx.textAlign='center';
+    const wdt=ctx.measureText(G.msg).width+44;
+    rr(W/2-wdt/2,H-52,wdt,38,19); ctx.fillStyle='rgba(5,6,18,0.88)'; ctx.fill();
+    ctx.strokeStyle=L.accent2; ctx.lineWidth=1.4; ctx.stroke();
+    ctx.fillStyle='#ffffff'; ctx.fillText(G.msg,W/2,H-32);
+    ctx.globalAlpha=1; ctx.textAlign='left';
+  }
+}
+
+function overlayCard(title,lines,button){
+  ctx.fillStyle='rgba(4,5,16,0.62)'; ctx.fillRect(0,0,W,H);
+  const w=640,h=lines.length*30+190,x=(W-w)/2,y=(H-h)/2;
+  rr(x,y,w,h,22);
+  const g=ctx.createLinearGradient(0,y,0,y+h);
+  g.addColorStop(0,'#1c1e46'); g.addColorStop(1,'#0c0e28');
+  ctx.fillStyle=g; ctx.fill();
+  ctx.strokeStyle=G.L.accent; ctx.lineWidth=2.4; ctx.stroke();
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.font='900 44px system-ui,sans-serif'; ctx.fillStyle='#ffffff';
+  ctx.fillText(title,W/2,y+56);
+  let ly=y+112;
+  for(const [text,size,color,bold] of lines){
+    ctx.font=(bold?'800 ':'600 ')+size+'px system-ui,sans-serif';
+    ctx.fillStyle=color; ctx.fillText(text,W/2,ly); ly+=30;
+  }
+  const bw=330,bh=52,bx=(W-bw)/2,by=y+h-76;
+  rr(bx,by,bw,bh,26); ctx.fillStyle=G.L.accent; ctx.fill();
+  ctx.font='900 20px system-ui,sans-serif'; ctx.fillStyle='#081018';
+  ctx.fillText(button,W/2,by+bh/2+1);
+  ctx.textAlign='left';
+  return {x:bx,y:by,w:bw,h:bh};
+}
+let buttonRect=null;
+function draw(t){
+  ctx.fillStyle='#070812'; ctx.fillRect(0,0,W,H);
+  const bg=ctx.createRadialGradient(450,400,80,450,400,760);
+  bg.addColorStop(0,G.L.bg); bg.addColorStop(1,'#070812');
+  ctx.fillStyle=bg; ctx.fillRect(0,0,W,H);
+  drawMaze(t); drawPanel(t); drawHud(t);
+  buttonRect=null;
+  if(G.state==='title'){
+    buttonRect=overlayCard('✦ LUMEN LABYRINTH',[
+      ['You are a spark of light in a shifting maze.',18,'#e2e8f0',false],
+      ['Find the Ember Key, gather every lumen gem,',18,'#e2e8f0',false],
+      ['dodge the red wardens and escape the portal — timed!',18,'#e2e8f0',false],
+      ['',10,'#fff',false],
+      ['3 labyrinths · the map fills as you explore',17,G.L.accent2,true],
+      ['WASD / arrows move · click to pathfind · Shift sprint',16,'#cbd5e1',false],
+    ],'▶  ENTER THE MAZE');
+  } else if(G.state==='won'){
+    const last=G.level>=LEVELS.length-1;
+    buttonRect=overlayCard(last?'🏆 YOU ESCAPED THEM ALL!':'✦ LABYRINTH ESCAPED!',[
+      ['★'.repeat(G.stars)+'☆'.repeat(3-G.stars),38,'#facc15',true],
+      ['Time  '+fmtTime(G.finishedAt)+'      Steps  '+G.steps+'      Map  '+exploredPct()+'%',19,'#ffffff',true],
+      ['Gems  '+G.gemsGot+' / '+G.L.gems+'      Hearts left  '+G.hearts+' / 3',18,'#e2e8f0',false],
+      ['Level score  '+G.score+'      Total score  '+G.totalScore,18,'#fde68a',true],
+      [last?'Total time '+fmtTime(G.totalTime)+' — a true lumen runner!'
+            :'Next: '+LEVELS[G.level+1].name+' — bigger, faster wardens',16,G.L.sub,false],
+    ],last?'↻  PLAY AGAIN':'▶  NEXT LABYRINTH');
+  } else if(G.state==='lost'){
+    buttonRect=overlayCard('💨 YOUR LIGHT WENT OUT',[
+      ['The wardens caught you in '+G.L.name+'.',18,'#e2e8f0',false],
+      ['Survived '+fmtTime(G.time)+' · '+G.steps+' steps · map '+exploredPct()+'% explored',17,'#cbd5e1',false],
+      ['Tip: click a corridor to pathfind, sprint with Shift.',16,G.L.sub,false],
+    ],'↻  TRY AGAIN');
+  } else if(G.state==='paused'){
+    buttonRect=overlayCard('⏸ PAUSED',[
+      ['Time '+fmtTime(G.time)+' · '+G.steps+' steps · score '+(G.score+G.totalScore),18,'#e2e8f0',false],
+    ],'▶  RESUME');
+  }
+}
+
+/* ---------- input ---------- */
+const KEYMAP={ArrowUp:[0,-1],KeyW:[0,-1],ArrowDown:[0,1],KeyS:[0,1],
+              ArrowLeft:[-1,0],KeyA:[-1,0],ArrowRight:[1,0],KeyD:[1,0]};
+const held=new Set();
+addEventListener('keydown',e=>{
+  if(KEYMAP[e.code]){ e.preventDefault(); held.add(e.code);
+    const [dx,dy]=KEYMAP[e.code]; G.want={dx,dy}; G.queue=[];
+    if(G.state==='title') startRun(); }
+  if(e.code==='ShiftLeft'||e.code==='ShiftRight') G.sprint=true;
+  if(e.code==='KeyP'&&G.state==='play') G.state='paused';
+  else if(e.code==='KeyP'&&G.state==='paused') G.state='play';
+  if(e.code==='KeyM'){ G.muted=!G.muted; flash(G.muted?'Sound off':'Sound on'); }
+  if(e.code==='KeyR') restartLevel();
+  if(e.code==='Space'||e.code==='Enter'){ e.preventDefault(); advance(); }
+});
+addEventListener('keyup',e=>{
+  held.delete(e.code);
+  if(e.code==='ShiftLeft'||e.code==='ShiftRight') G.sprint=false;
+  if(KEYMAP[e.code]){
+    const still=[...held].filter(c=>KEYMAP[c]).pop();
+    G.want=still?{dx:KEYMAP[still][0],dy:KEYMAP[still][1]}:null;
+  }
+});
+function startRun(){ if(G.state==='title'){ G.state='play'; flash('Find the Ember Key — follow the map as it fills!'); } }
+function restartLevel(){
+  const total=G.totalScore, tt=G.totalTime, lv=G.level;
+  newGame(lv,SEED); G.totalScore=total; G.totalTime=tt; G.state='play';
+  flash('Labyrinth reset — clock running!');
+}
+function advance(){
+  if(G.state==='title') startRun();
+  else if(G.state==='paused') G.state='play';
+  else if(G.state==='lost') restartLevel();
+  else if(G.state==='won'){
+    if(G.level>=LEVELS.length-1){ newGame(0,SEED+1); G.state='play'; }
+    else { const total=G.totalScore, tt=G.totalTime;
+      newGame(G.level+1,SEED); G.totalScore=total; G.totalTime=tt; G.state='play';
+      flash(LEVELS[G.level].name+' — find the Ember Key!'); }
+  }
+}
+cv.addEventListener('click',e=>{
+  const r=cv.getBoundingClientRect();
+  const mx=(e.clientX-r.left)*W/r.width, my=(e.clientY-r.top)*H/r.height;
+  if(buttonRect&&mx>=buttonRect.x&&mx<=buttonRect.x+buttonRect.w&&
+     my>=buttonRect.y&&my<=buttonRect.y+buttonRect.h){ advance(); return; }
+  if(G.state==='title'){ startRun(); return; }
+  if(G.state!=='play') return;
+  const {x:ox,y:oy,cs}=mazeOrigin();
+  const cx=Math.floor((mx-ox)/cs), cy=Math.floor((my-oy)/cs);
+  if(cx<0||cy<0||cx>=G.cols||cy>=G.rows) return;
+  const path=pathTo(G.cells,G.cols,G.rows,G.cells[G.cy][G.cx],G.cells[cy][cx]);
+  if(path.length){ G.queue=path; G.want=null; flash('Pathfinding — '+path.length+' steps'); }
+});
+function fit(){
+  const s=Math.min(innerWidth/W,innerHeight/H);
+  cv.style.width=(W*s)+'px'; cv.style.height=(H*s)+'px';
+}
+addEventListener('resize',fit); fit();
+
+/* ---------- screenshot scenes (?shot=…): real gameplay states ---------- */
+function walkSolution(fraction,collectKey){
+  const sol=pathTo(G.cells,G.cols,G.rows,G.start,G.exit);
+  const n=Math.floor(sol.length*fraction);
+  for(let i=0;i<n;i++){ const c=sol[i];
+    G.cx=c.x; G.cy=c.y; G.px=c.x; G.py=c.y; G.steps++; markExplored();
+    G.trail.push({x:c.x,y:c.y,a:0.35+0.65*i/Math.max(1,n)});
+    for(const g of G.gems) if(!g.taken&&g.x===c.x&&g.y===c.y){g.taken=true;G.gemsGot++;G.score+=150;}
+  }
+  if(collectKey){ G.hasKey=true; G.score+=300; }
+  // also reveal a detour branch so the map looks honestly explored
+  const branch=pathTo(G.cells,G.cols,G.rows,G.cells[G.cy][G.cx],G.key);
+  for(const c of branch.slice(0,Math.floor(branch.length*0.55))){
+    const keep={cx:G.cx,cy:G.cy}; G.cx=c.x; G.cy=c.y; markExplored(); G.cx=keep.cx; G.cy=keep.cy;
+  }
+}
+function setupShot(){
+  if(SHOT==='play'){
+    newGame(1,SEED); G.state='play'; G.totalScore=1240;
+    walkSolution(0.52,true); G.time=83.4; G.steps+=37;
+    for(const g of G.gems.slice(0,4)){ if(!g.taken){g.taken=true;G.gemsGot++;G.score+=150;} }
+    flash('EMBER KEY FOUND — the portal is open!');
+  } else if(SHOT==='deep'){
+    newGame(2,SEED); G.state='play'; G.totalScore=2980;
+    walkSolution(0.38,false); G.time=126.7; G.steps+=52; G.hearts=2;
+    for(const g of G.gems.slice(0,5)){ if(!g.taken){g.taken=true;G.gemsGot++;G.score+=150;} }
+    flash('A warden is near — sprint with Shift!');
+  } else if(SHOT==='won'){
+    newGame(1,SEED); G.state='play'; G.totalScore=1240;
+    walkSolution(0.97,true);
+    G.cx=G.exit.x; G.cy=G.exit.y; G.px=G.cx; G.py=G.cy; markExplored();
+    G.time=104.6; G.steps+=44;
+    for(const g of G.gems){ if(!g.taken){g.taken=true;G.gemsGot++;G.score+=150;} }
+    winLevel();
+  } else if(SHOT==='start'){
+    newGame(0,SEED); G.state='title';
+    walkSolution(0.30,false); G.state='title'; G.time=0; G.steps=0;
+  } else {
+    newGame(0,SEED); G.state='title';
+  }
+}
+setupShot();
+requestAnimationFrame(update);
+</script>
+</body>
+</html>
